@@ -15,8 +15,23 @@ fn asset_next_to_exe(name: &str) -> Option<PathBuf> {
     if p.exists() { Some(p) } else { None }
 }
 
+fn bun_next_to_exe() -> Option<String> {
+    // Release bundles ship the Bun binary next to rustron-app ("bun" / "bun.exe").
+    for name in ["bun.exe", "bun"] {
+        if let Some(p) = asset_next_to_exe(name) {
+            return Some(p.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
 fn main() {
     let mut app = App::new("rustron-app", env!("CARGO_PKG_VERSION"));
+
+    // Prefer the bundled Bun binary; fall back to `bun` on PATH.
+    if let Some(bun) = bun_next_to_exe() {
+        app.with_bun_path(bun);
+    }
 
     // Main process: Bun running main.ts if present next to the exe, else embedded.
     if let Some(main_ts) = asset_next_to_exe("main.ts") {
