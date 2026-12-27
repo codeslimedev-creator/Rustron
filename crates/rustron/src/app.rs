@@ -1,0 +1,267 @@
+use crate::window::BrowserWindowHandle;
+use rustron_core::window::WindowOptions;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use tao::event::{Event, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoop, EventLoopWindowTarget};
+use tao::window::{Window, WindowBuilder, WindowId};
+use wry::WebViewBuilder;
+
+pub type IpcHandler = Arc<dyn Fn(&str, Value) -> Option<Value> + Send + Sync>;
+pub type MenuHandler = Arc<dyn Fn(&str) + Send + Sync>;
+
+pub(crate) struct State {
+    pub next_id: u64,
+    pub windows: HashMap<u64, Window>,
+    pub by_window_id: HashMap<WindowId, u64>,
+    pub webviews: HashMap<u64, wry::WebView>,
+    pub ipc_handler: Option<IpcHandler>,
+    pub menu_handler: Option<MenuHandler>,
+    pub menu: Option<muda::Menu>,
+    pub ready_done: bool,
+}
+
+/// Context handed to callbacks that run on the event-loop thread
+/// (`ready` in `Event::Resumed`, menu clicks in the event loop).
+pub struct AppContext<'a> {
+    pub(crate) target: &'a EventLoopWindowTarget<()>,
+    pub(crate) state: Arc<Mutex<State>>,
+}
+
+impl<'a> AppContext<'a> {
+    /// Electron: `new BrowserWindow(options)` + `webContents`.
+    pub fn create_window(&self, options: WindowOptions) -> BrowserWindowHandle {
+        let window = WindowBuilder::new()
+            .with_title(&options.title)
+            .with_inner_size(tao::dpi::LogicalSize::new(
+                f64::from(options.width),
+                f64::from(options.height),
+            ))
+            .with_resizable(options.resizable)
+            .with_decorations(options.decorations)
+            .with_always_on_top(options.always_on_top)
+            .with_fullscreen(options.fullscreen.then_some(
+                tao::window::Fullscreen::Borderless(None),
+            ))
+            .build(self.target)
+            .expect("create tao window");
+
+        // Reserve the id BEFORE building the webview so the IPC closure can
+        // capture it — but do NOT hold the state lock across build(): wry may
+        // synchronously deliver IPC on some platforms and deadlock.
+        let id = {
+            let mut st = self.state.lock().unwrap();
+            st.next_id += 1;
+            st.next_id
+        };
+
+        let state_for_ipc = self.state.clone();
+        let ipc_id = id;
+        let builder = WebViewBuilder::new()
+            .with_initialization_script(rustron_ipc::PRELOAD_JS)
+            .with_html("<html><body style=\"font-family:sans-serif\">Rustron</body></html>")
+            .with_devtools(options.webview.devtools)
+            .with_ipc_handler(move |req: wry::http::Request<String>| {
+                let msg = req.body().clone();
+                let Ok(v) = serde_json::from_str::<Value>(&msg) else { return };
+                let channel = v.get("channel").and_then(Value::as_str).unwrap_or("").to_string();
+                let payload = v.get("payload").cloned().unwrap_or(Value::Null);
+                let call_id = v.get("id").and_then(Value::as_u64);
+                let handler = {
+                    let guard = state_for_ipc.lock().unwrap();
+                    guard.ipc_handler.clone()
+                };
+                let reply = handler.as_ref().and_then(|h| h(&channel, payload));
+                if let Some(cid) = call_id {
+                    let guard = state_for_ipc.lock().unwrap();
+                    if let Some(wv) = guard.webviews.get(&ipc_id) {
+                        let js = rustron_ipc::reply_js(cid, reply.unwrap_or(Value::Null));
+                        let _ = wv.evaluate_script(&js);
+                    }
+                }
+            });
+
+        #[cfg(target_os = "linux")]
+        let webview = {
+            use tao::platform::unix::WindowExtUnix;
+            use wry::WebViewBuilderExtUnix;
+            let vbox = window.default_vbox().expect("tao default vbox on Linux");
+            builder.build_gtk(vbox).expect("create WebKitGTK webview")
+        };
+        #[cfg(not(target_os = "linux"))]
+        let webview = builder.build(&window).expect("create system webview");
+
+        let tao_id = window.id();
+        {
+            let mut st = self.state.lock().unwrap();
+            st.windows.insert(id, window);
+            st.by_window_id.insert(tao_id, id);
+            st.webviews.insert(id, webview);
+        }
+        BrowserWindowHandle { id, state: self.state.clone() }
+    }
+
+    /// Send an event to a renderer: Electron `webContents.send`.
+    pub fn send_to(&self, handle: &BrowserWindowHandle, channel: &str, payload: Value) {
+        let st = self.state.lock().unwrap();
+        if let Some(wv) = st.webviews.get(&handle.id) {
+            let _ = wv.evaluate_script(&rustron_ipc::event_js(channel, payload));
+        }
+    }
+
+    /// Install a native menu (Electron `Menu.setApplicationMenu`).
+    /// Uses `muda` — same crate Tauri uses — no hand-written FFI.
+    pub fn set_application_menu(&self, menu: muda::Menu) {
+        #[cfg(target_os = "macos")]
+        menu.init_for_nsapp();
+        let mut st = self.state.lock().unwrap();
+        st.menu = Some(menu);
+    }
+
+    /// Electron `dialog.showOpenDialog` (synchronous, native).
+    pub fn show_open_dialog(&self, options: &rustron_core::dialog::OpenDialogOptions) -> rustron_core::dialog::OpenDialogResult {
+        let mut dlg = rfd::FileDialog::new().set_title(&options.title);
+        if !options.default_path.is_empty() {
+            dlg = dlg.set_directory(&options.default_path);
+        }
+        for (label, exts) in &options.filters {
+            dlg = dlg.add_filter(label, exts);
+        }
+        let paths: Vec<String> = if options.open_directory {
+            dlg.pick_folder().map(|p| vec![p.to_string_lossy().into_owned()]).unwrap_or_default()
+        } else if options.multi_selections {
+            dlg.pick_files().map(|ps| ps.iter().map(|p| p.to_string_lossy().into_owned()).collect()).unwrap_or_default()
+        } else {
+            dlg.pick_file().map(|p| vec![p.to_string_lossy().into_owned()]).unwrap_or_default()
+        };
+        rustron_core::dialog::OpenDialogResult { canceled: paths.is_empty(), file_paths: paths }
+    }
+
+    /// Electron `dialog.showMessageBox` (synchronous, native).
+    pub fn show_message_box(&self, options: &rustron_core::dialog::MessageBoxOptions) -> usize {
+        let mut dlg = rfd::MessageDialog::new()
+            .set_title(&options.title)
+            .set_description(&options.message);
+        dlg = match options.kind {
+            rustron_core::dialog::MessageBoxType::Error => dlg.set_level(rfd::MessageLevel::Error),
+            rustron_core::dialog::MessageBoxType::Warning => dlg.set_level(rfd::MessageLevel::Warning),
+            rustron_core::dialog::MessageBoxType::Info => dlg.set_level(rfd::MessageLevel::Info),
+            _ => dlg.set_level(rfd::MessageLevel::Info),
+        };
+        if let Some(first) = options.buttons.first() {
+            dlg = dlg.set_buttons(rfd::MessageButtons::OkCustom(first.clone()));
+        }
+        let _ = dlg.show();
+        options.default_id
+    }
+
+    /// Electron `Notification` — real desktop notification.
+    pub fn show_notification(&self, options: &rustron_core::notification::NotificationOptions) {
+        let _ = notify_rust::Notification::new()
+            .summary(&options.title)
+            .body(&options.body)
+            .show();
+    }
+
+    /// Electron `clipboard.writeText/readText` (arboard).
+    pub fn clipboard_write_text(&self, text: &str) -> rustron_core::Result<()> {
+        let mut cb = arboard::Clipboard::new().map_err(|e| rustron_core::RustronError::Ipc(e.to_string()))?;
+        cb.set_text(text.to_string()).map_err(|e| rustron_core::RustronError::Ipc(e.to_string()))
+    }
+    pub fn clipboard_read_text(&self) -> rustron_core::Result<String> {
+        let mut cb = arboard::Clipboard::new().map_err(|e| rustron_core::RustronError::Ipc(e.to_string()))?;
+        cb.get_text().map_err(|e| rustron_core::RustronError::Ipc(e.to_string()))
+    }
+}
+
+/// Electron-style application object.
+pub struct App {
+    name: String,
+    version: String,
+    ready: Option<Box<dyn FnOnce(&AppContext<'_>) + Send>>,
+    ipc_handler: Option<IpcHandler>,
+    menu_handler: Option<MenuHandler>,
+}
+
+impl App {
+    pub fn new(name: impl Into<String>, version: impl Into<String>) -> Self {
+        Self { name: name.into(), version: version.into(), ready: None, ipc_handler: None, menu_handler: None }
+    }
+    /// Electron: `app.whenReady().then(cb)` — runs on `Event::Resumed`.
+    pub fn on_ready<F>(&mut self, f: F) -> &mut Self
+    where F: FnOnce(&AppContext<'_>) + Send + 'static {
+        self.ready = Some(Box::new(f));
+        self
+    }
+    /// Register the `ipcMain.on/handle` equivalent.
+    pub fn on_ipc<F>(&mut self, f: F) -> &mut Self
+    where F: Fn(&str, Value) -> Option<Value> + Send + Sync + 'static {
+        self.ipc_handler = Some(Arc::new(f));
+        self
+    }
+    /// Handler for native menu clicks (muda MenuEvent id).
+    pub fn on_menu<F>(&mut self, f: F) -> &mut Self
+    where F: Fn(&str) + Send + Sync + 'static {
+        self.menu_handler = Some(Arc::new(f));
+        self
+    }
+    pub fn name(&self) -> &str { &self.name }
+    pub fn version(&self) -> &str { &self.version }
+
+    pub fn run(&mut self) {
+        let event_loop: EventLoop<()> = EventLoop::new();
+        let state = Arc::new(Mutex::new(State {
+            next_id: 0,
+            windows: HashMap::new(),
+            by_window_id: HashMap::new(),
+            webviews: HashMap::new(),
+            ipc_handler: self.ipc_handler.clone(),
+            menu_handler: self.menu_handler.clone(),
+            menu: None,
+            ready_done: false,
+        }));
+        let mut ready = self.ready.take();
+        let menu_receiver = muda::MenuEvent::receiver();
+
+        event_loop.run(move |event, window_target, control_flow| {
+            *control_flow = ControlFlow::Wait;
+            match event {
+                Event::Resumed => {
+                    let mut done = false;
+                    {
+                        let mut st = state.lock().unwrap();
+                        if !st.ready_done { st.ready_done = true; done = true; }
+                    }
+                    if done {
+                        if let Some(cb) = ready.take() {
+                            let ctx = AppContext { target: window_target, state: state.clone() };
+                            cb(&ctx);
+                        }
+                    }
+                }
+                Event::WindowEvent { event: WindowEvent::CloseRequested, window_id, .. } => {
+                    let mut st = state.lock().unwrap();
+                    if let Some(our_id) = st.by_window_id.remove(&window_id) {
+                        st.windows.remove(&our_id);
+                        st.webviews.remove(&our_id);
+                    }
+                    if st.windows.is_empty() {
+                        *control_flow = ControlFlow::Exit;
+                    }
+                }
+                _ => {}
+            }
+            // Native menu clicks (muda channel, drained each loop iteration).
+            if let Ok(menu_event) = menu_receiver.try_recv() {
+                let handler = {
+                    let st = state.lock().unwrap();
+                    st.menu_handler.clone()
+                };
+                if let Some(h) = handler {
+                    h(menu_event.id().0.as_str());
+                }
+            }
+        });
+    }
+}

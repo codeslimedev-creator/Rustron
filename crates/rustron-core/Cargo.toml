@@ -1,0 +1,11 @@
+[package]
+name = "rustron-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core types and API surface mirroring Electron, backend-agnostic"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
