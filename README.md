@@ -17,6 +17,32 @@ Windows come from `tao`. There is **no Chromium fork to compile**: the
 ~10M-line C++/ObjC translation problem is solved by consuming the official
 generated FFI bindings instead of hand-translating Chromium internals.
 
+## Architecture: Rust engine + Bun main process + HTML renderer
+
+This is the explicit design (Electron translated in spirit, not in engine):
+
+- **Rust (motor por detrás)** — `tao` windows + `wry` system webview
+  (WebView2 / WKWebView / WebKitGTK). No Chromium, no Node.
+- **HTML/CSS/JS** — you write the UI as web files, like Electron.
+- **Bun** — JavaScript runtime of the *main process* instead of Node.js.
+  Bun runs as a supervised child process (`bun run main.ts`) bridged to Rust
+  over NDJSON on stdin/stdout. Your TS/JS handlers are the `ipcMain` side.
+
+```rust
+let mut app = App::new("mi-app", "1.0.0");
+app.with_bun_script("main.ts");            // or with_bun_inline(DEFAULT_BUN_MAIN)
+app.on_ready(|ctx| {
+    ctx.create_window(WindowOptions::default()).load_file(Path::new("index.html"));
+});
+app.run();
+```
+
+In `main.ts` (Bun): `handle("ping", (args) => ({ pong: args[0] }))` —
+in the page: `await window.rustron.ipcRenderer.invoke("ping", "hola")`.
+See `crates/rustron/src/bun.rs` and `crates/rustron/examples/bun_app.rs`.
+Requires Bun on PATH: `curl -fsSL https://bun.sh/install | bash`
+(CI and the Codespaces devcontainer install it automatically).
+
 ## Quick start
 
 ```rust

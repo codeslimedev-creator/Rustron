@@ -1,4 +1,5 @@
 use crate::window::BrowserWindowHandle;
+use crate::bun::BunProcess;
 use rustron_core::window::WindowOptions;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -20,6 +21,7 @@ pub(crate) struct State {
     pub menu_handler: Option<MenuHandler>,
     pub menu: Option<muda::Menu>,
     pub ready_done: bool,
+    pub bun: Option<Arc<BunProcess>>,
 }
 
 /// Context handed to callbacks that run on the event-loop thread
@@ -72,6 +74,16 @@ impl<'a> AppContext<'a> {
                     let guard = state_for_ipc.lock().unwrap();
                     guard.ipc_handler.clone()
                 };
+                // Bun mode: forward to the Bun main process; its reply is
+                // routed back by the reader thread in App::run.
+                let bun = {
+                    let guard = state_for_ipc.lock().unwrap();
+                    guard.bun.clone()
+                };
+                if let Some(bun_proc) = bun {
+                    let _ = bun_proc.send(&channel, payload, call_id, ipc_id);
+                    return;
+                }
                 let reply = handler.as_ref().and_then(|h| h(&channel, payload));
                 if let Some(cid) = call_id {
                     let guard = state_for_ipc.lock().unwrap();
@@ -182,11 +194,14 @@ pub struct App {
     ready: Option<Box<dyn FnOnce(&AppContext<'_>) + Send>>,
     ipc_handler: Option<IpcHandler>,
     menu_handler: Option<MenuHandler>,
+    bun_script: Option<String>,
+    bun_inline: Option<String>,
+    bun_path: Option<String>,
 }
 
 impl App {
     pub fn new(name: impl Into<String>, version: impl Into<String>) -> Self {
-        Self { name: name.into(), version: version.into(), ready: None, ipc_handler: None, menu_handler: None }
+        Self { name: name.into(), version: version.into(), ready: None, ipc_handler: None, menu_handler: None, bun_script: None, bun_inline: None, bun_path: None }
     }
     /// Electron: `app.whenReady().then(cb)` — runs on `Event::Resumed`.
     pub fn on_ready<F>(&mut self, f: F) -> &mut Self
@@ -209,6 +224,24 @@ impl App {
     pub fn name(&self) -> &str { &self.name }
     pub fn version(&self) -> &str { &self.version }
 
+    /// Use Bun as the JavaScript main process instead of a Rust closure.
+    /// The renderer still calls `ipcRenderer.invoke(...)`; messages are
+    /// forwarded to `bun run <script>` over NDJSON stdin/stdout.
+    pub fn with_bun_script(&mut self, script: impl Into<String>) -> &mut Self {
+        self.bun_script = Some(script.into());
+        self
+    }
+    /// Same, but with inline TypeScript source (no external file needed).
+    pub fn with_bun_inline(&mut self, source: impl Into<String>) -> &mut Self {
+        self.bun_inline = Some(source.into());
+        self
+    }
+    /// Explicit path to the bun binary (for bundled production builds).
+    pub fn with_bun_path(&mut self, path: impl Into<String>) -> &mut Self {
+        self.bun_path = Some(path.into());
+        self
+    }
+
     pub fn run(&mut self) {
         let event_loop: EventLoop<()> = EventLoop::new();
         let state = Arc::new(Mutex::new(State {
@@ -220,7 +253,32 @@ impl App {
             menu_handler: self.menu_handler.clone(),
             menu: None,
             ready_done: false,
+            bun: None,
         }));
+        // Spawn Bun main process if configured, and route its replies/events
+        // back into the matching webview.
+        // NOTE: muda::Menu is not Send, so the Bun reader thread cannot
+        // capture State. It forwards through an mpsc channel and the event
+        // loop (UI thread) drains it — the correct place for webview calls.
+        let (bun_tx, bun_rx) = std::sync::mpsc::channel::<(Option<u64>, Option<String>, Value)>();
+        if self.bun_script.is_some() || self.bun_inline.is_some() {
+            let mut proc = if let Some(src) = &self.bun_inline {
+                BunProcess::spawn_inline(src, self.bun_path.as_deref())
+            } else {
+                BunProcess::spawn(self.bun_script.as_deref().unwrap(), self.bun_path.as_deref())
+            }.expect("spawn bun main process (install Bun: curl -fsSL https://bun.sh/install | bash)");
+            let tx_reply = bun_tx.clone();
+            let tx_event = bun_tx.clone();
+            proc.start_reader(
+                Arc::new(move |id, payload| {
+                    let _ = tx_reply.send((Some(id), None, payload));
+                }),
+                Arc::new(move |channel, payload| {
+                    let _ = tx_event.send((None, Some(channel.to_string()), payload));
+                }),
+            );
+            state.lock().unwrap().bun = Some(Arc::new(proc));
+        }
         let mut ready = self.ready.take();
         let menu_receiver = muda::MenuEvent::receiver();
 
@@ -260,6 +318,17 @@ impl App {
                 };
                 if let Some(h) = handler {
                     h(menu_event.id().0.as_str());
+                }
+            }
+            // Bun replies/events (reader thread -> UI thread via mpsc).
+            while let Ok((reply_id, event_channel, payload)) = bun_rx.try_recv() {
+                let guard = state.lock().unwrap();
+                for wv in guard.webviews.values() {
+                    if let Some(id) = reply_id {
+                        let _ = wv.evaluate_script(&rustron_ipc::reply_js(id, payload.clone()));
+                    } else if let Some(ch) = &event_channel {
+                        let _ = wv.evaluate_script(&rustron_ipc::event_js(ch, payload.clone()));
+                    }
                 }
             }
         });

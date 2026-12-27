@@ -24,11 +24,17 @@
 //!
 //! Backends: WebView2 (Windows), WKWebView (macOS), WebKitGTK (Linux) —
 //! all through `wry`; windows through `tao`. No bundled Chromium.
+//!
+//! JavaScript main process: optionally **Bun** instead of Node
+//! (`app.with_bun_script("main.ts")`). The Rust engine owns the window and
+//! system webview; you write HTML/JS for the renderer and TS/JS for Bun.
 
 pub mod app;
+pub mod bun;
 pub mod window;
 
 pub use app::{App, AppContext, IpcHandler};
+pub use bun::{BunProcess, DEFAULT_BUN_MAIN};
 pub use rustron_core::window::WindowOptions;
 pub use rustron_core::{Result, RustronError};
 pub use rustron_ipc::IpcMessage;
