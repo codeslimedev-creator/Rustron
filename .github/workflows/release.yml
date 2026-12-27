@@ -1,0 +1,82 @@
+name: Release
+
+# Publishes binaries to GitHub Releases when a version tag is pushed,
+# e.g. v0.1.0 — or manually from the Actions tab (workflow_dispatch).
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag name for the release (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: rustron-app-linux-x64.tar.gz
+            exe: rustron-app
+          - os: windows-latest
+            artifact: rustron-app-windows-x64.zip
+            exe: rustron-app.exe
+          - os: macos-latest
+            artifact: rustron-app-macos.tar.gz
+            exe: rustron-app
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Bun (bundled next to the binary)
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install Linux webview deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
+
+      - name: Build rustron-app (release)
+        run: cargo build --release -p rustron --bin rustron-app
+
+      - name: Stage release bundle
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/release/${{ matrix.exe }}" "dist/${{ matrix.exe }}"
+          cp app-template/index.html dist/index.html
+          cp app-template/main.ts dist/main.ts
+          cp README.md dist/README.md
+          # Bundle the Bun binary so end users don't need Bun on PATH.
+          BUN_BIN="$(which bun)"
+          cp "$BUN_BIN" "dist/bun${{ runner.os == 'Windows' && '.exe' || '' }}"
+          ls -lh dist
+
+      - name: Pack artifact (Linux/macOS)
+        if: runner.os != 'Windows'
+        run: tar -czf "${{ matrix.artifact }}" -C dist .
+
+      - name: Pack artifact (Windows)
+        if: runner.os == 'Windows'
+        run: Compress-Archive -Path dist/* -DestinationPath "${{ matrix.artifact }}"
+
+      - name: Upload to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: ${{ matrix.artifact }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

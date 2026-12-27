@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Rustron App</title>
+  <style>
+    body { font-family: system-ui, sans-serif; padding: 2rem; max-width: 760px; }
+    button { padding: .5rem 1rem; margin-right: .5rem; cursor: pointer; }
+    pre { background: #111; color: #eee; padding: 1rem; border-radius: 8px; min-height: 6rem; }
+  </style>
+</head>
+<body>
+  <h1>Rustron App</h1>
+  <p>Motor Rust (tao + webview del sistema) · Proceso principal en <b>Bun</b> · Renderer HTML/JS</p>
+  <p>
+    <button id="ping">Ping a Bun</button>
+    <button id="info">App info (Bun)</button>
+  </p>
+  <pre id="out"></pre>
+  <script>
+    const out = document.getElementById('out');
+    const log = (s) => { out.textContent += s + '\n'; };
+
+    document.getElementById('ping').onclick = async () => {
+      const r = await window.rustron.ipcRenderer.invoke('ping', 'hola bun');
+      log('invoke ping -> ' + JSON.stringify(r));
+    };
+    document.getElementById('info').onclick = async () => {
+      const r = await window.rustron.ipcRenderer.invoke('app:info');
+      log('invoke app:info -> ' + JSON.stringify(r));
+    };
+    // Eventos push desde el proceso principal (Bun -> Rust -> webview)
+    window.rustron.ipcRenderer.on('saludo', (_e, payload) => {
+      log('evento saludo -> ' + JSON.stringify(payload));
+    });
+    window.rustron.ipcRenderer.send('renderer:ready');
+  </script>
+</body>
+</html>
