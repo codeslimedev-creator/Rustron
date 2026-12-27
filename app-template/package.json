@@ -1,0 +1,15 @@
+{
+  "name": "rustron-app",
+  "version": "0.1.0",
+  "description": "Rustron app (Rust engine + Bun main process + HTML renderer)",
+  "main": "main.ts",
+  "type": "module",
+  "scripts": {
+    "start": "bun ../cli/rustron.ts start .",
+    "package": "bun ../cli/rustron.ts package .",
+    "make": "bun ../cli/rustron.ts make ."
+  },
+  "rustron": {
+    "window": { "title": "Rustron App", "width": 1024, "height": 720 }
+  }
+}

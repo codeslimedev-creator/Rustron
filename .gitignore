@@ -2,3 +2,7 @@
 **/*.rs.bk
 Cargo.lock
 electron-src/
+node_modules/
+out/
+app-template/out/
+app-template/node_modules/

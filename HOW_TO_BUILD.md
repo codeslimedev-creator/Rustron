@@ -4,8 +4,35 @@ Rustron = motor en **Rust** (`tao` + webview del sistema: WebView2 / WKWebView /
 WebKitGTK) + proceso principal en **Bun** (TypeScript/JS, en vez de Node) +
 **HTML/CSS/JS** en el renderer. No lleva Chromium embebido.
 
-Hay dos formas de usarlo. La rápida (sin tocar Rust) y la completa (con tu
-propio binario Rust). Empieza por la rápida.
+## Workflow estilo Electron (recomendado — sin comandos de Rust)
+
+Igual que una app de Electron: tu proyecto es `package.json` + `index.html`
++ `main.ts`, y compilas con Bun. El motor Rustron se descarga solo.
+
+```bash
+# 1. Crea tu carpeta con la plantilla (o copia app-template/)
+mkdir mi-app && cd mi-app
+cp ../Rustron/app-template/package.json ../Rustron/app-template/index.html ../Rustron/app-template/main.ts .
+
+# 2. Edita index.html (tu UI) y main.ts (tu proceso principal en Bun)
+
+# 3. Ejecuta, empaqueta o distribuye — como en Electron Forge:
+bun run start      # arranca tu app
+bun run package    # genera ./out/<tu-app>-<os>-<arch>/ listo para entregar
+bun run make       # package + .zip/.tar.gz instalable en ./out/
+```
+
+Por dentro, `bun run start/package/make` ejecuta `cli/rustron.ts`: descarga
+el binario `rustron-app` de GitHub Releases para tu sistema (o usa el build
+local si estás en el workspace), copia el binario de Bun, y ensambla
+`motor + bun + tu index.html/main.ts`. **No necesitas Rust ni cargo** para
+desarrollar tu app; Rust solo hace falta si quieres recompilar el motor.
+
+La carpeta resultante en `out/` ES tu aplicación: comprímela y distribúyela.
+
+---
+
+### Manual (lo que hace el CLI por ti)
 
 ---
 
