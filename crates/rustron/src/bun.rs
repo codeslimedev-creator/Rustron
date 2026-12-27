@@ -35,16 +35,34 @@ impl BunProcess {
     /// looking up `bun` on PATH; pass an explicit path to bundle Bun next to
     /// the executable in production.
     pub fn spawn(script: &str, bun_path: Option<&str>) -> std::io::Result<Self> {
+        Self::spawn_in(script, bun_path, None)
+    }
+
+    /// Same as [`Self::spawn`] but with an explicit working directory.
+    /// Embedded-bundle apps extract `main.ts` (and e.g. `server.ts` +
+    /// `vscode-web/`) to a temp dir and must run Bun there so relative
+    /// imports and `import.meta.dir`-independent lookups resolve.
+    pub fn spawn_in(
+        script: &str,
+        bun_path: Option<&str>,
+        cwd: Option<&std::path::Path>,
+    ) -> std::io::Result<Self> {
         let bin = bun_path.unwrap_or("bun");
-        let mut child = Command::new(bin)
-            .arg("run")
-            .arg(script)
+        let mut cmd = Command::new(bin);
+        cmd.arg("run").arg(script);
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()?;
         let stdin = child.stdin.take().expect("bun stdin piped");
-        Ok(Self { child, stdin: Arc::new(Mutex::new(stdin)) })
+        Ok(Self {
+            child,
+            stdin: Arc::new(Mutex::new(stdin)),
+        })
     }
 
     /// Spawn from an in-memory script written to a temp file — used by the
@@ -62,7 +80,9 @@ impl BunProcess {
             let reader = BufReader::new(stdout);
             for line in reader.lines() {
                 let Ok(line) = line else { break };
-                let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+                let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
                 if let Some(id) = v.get("id").and_then(Value::as_u64) {
                     let payload = v.get("payload").cloned().unwrap_or(Value::Null);
                     on_reply(id, payload);
@@ -77,7 +97,13 @@ impl BunProcess {
     }
 
     /// Send an invoke-style message to Bun; reply arrives via on_reply.
-    pub fn send(&self, channel: &str, payload: Value, id: Option<u64>, window_id: u64) -> std::io::Result<()> {
+    pub fn send(
+        &self,
+        channel: &str,
+        payload: Value,
+        id: Option<u64>,
+        window_id: u64,
+    ) -> std::io::Result<()> {
         let msg = serde_json::json!({
             "channel": channel,
             "payload": payload,

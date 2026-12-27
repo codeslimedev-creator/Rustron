@@ -1,5 +1,5 @@
-use crate::window::BrowserWindowHandle;
 use crate::bun::BunProcess;
+use crate::window::BrowserWindowHandle;
 use rustron_core::window::WindowOptions;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -22,6 +22,10 @@ pub(crate) struct State {
     pub menu: Option<muda::Menu>,
     pub ready_done: bool,
     pub bun: Option<Arc<BunProcess>>,
+    /// Resolver for the `rustron://app/` custom protocol (embedded bundles).
+    /// Read at webview-build time in `create_window`, because wry custom
+    /// protocols can only be registered on the builder, not afterwards.
+    pub embedded: Option<Arc<dyn Fn(&str) -> Option<(Vec<u8>, String)> + Send + Sync>>,
 }
 
 /// Context handed to callbacks that run on the event-loop thread
@@ -43,9 +47,11 @@ impl<'a> AppContext<'a> {
             .with_resizable(options.resizable)
             .with_decorations(options.decorations)
             .with_always_on_top(options.always_on_top)
-            .with_fullscreen(options.fullscreen.then_some(
-                tao::window::Fullscreen::Borderless(None),
-            ))
+            .with_fullscreen(
+                options
+                    .fullscreen
+                    .then_some(tao::window::Fullscreen::Borderless(None)),
+            )
             .build(self.target)
             .expect("create tao window");
 
@@ -60,14 +66,24 @@ impl<'a> AppContext<'a> {
 
         let state_for_ipc = self.state.clone();
         let ipc_id = id;
-        let builder = WebViewBuilder::new()
+        let embedded_resolver = {
+            let guard = self.state.lock().unwrap();
+            guard.embedded.clone()
+        };
+        let mut builder = WebViewBuilder::new()
             .with_initialization_script(rustron_ipc::PRELOAD_JS)
             .with_html("<html><body style=\"font-family:sans-serif\">Rustron</body></html>")
             .with_devtools(options.webview.devtools)
             .with_ipc_handler(move |req: wry::http::Request<String>| {
                 let msg = req.body().clone();
-                let Ok(v) = serde_json::from_str::<Value>(&msg) else { return };
-                let channel = v.get("channel").and_then(Value::as_str).unwrap_or("").to_string();
+                let Ok(v) = serde_json::from_str::<Value>(&msg) else {
+                    return;
+                };
+                let channel = v
+                    .get("channel")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
                 let payload = v.get("payload").cloned().unwrap_or(Value::Null);
                 let call_id = v.get("id").and_then(Value::as_u64);
                 let handler = {
@@ -94,6 +110,37 @@ impl<'a> AppContext<'a> {
                 }
             });
 
+        // Embedded single-file mode: serve renderer assets from memory via
+        // `rustron://app/<path>`. wry only allows custom protocols on the
+        // builder, so the resolver must be installed before create_window.
+        if let Some(resolver) = embedded_resolver {
+            builder =
+                builder.with_custom_protocol("rustron".into(), move |_webview_id, request| {
+                    use wry::http::header::CONTENT_TYPE;
+                    let raw_path = request.uri().path().to_string();
+                    let path = percent_decode_path(&raw_path);
+                    match resolver(&path) {
+                        Some((bytes, mime)) => wry::http::Response::builder()
+                            .header(CONTENT_TYPE, mime)
+                            .status(200)
+                            .body(bytes)
+                            .unwrap_or_else(|_| {
+                                wry::http::Response::builder()
+                                    .status(500)
+                                    .body(Vec::new())
+                                    .expect("500 response")
+                            })
+                            .map(Into::into),
+                        None => wry::http::Response::builder()
+                            .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+                            .status(404)
+                            .body(format!("not found: {path}").into_bytes())
+                            .expect("404 response")
+                            .map(Into::into),
+                    }
+                });
+        }
+
         #[cfg(target_os = "linux")]
         let webview = {
             use tao::platform::unix::WindowExtUnix;
@@ -111,7 +158,10 @@ impl<'a> AppContext<'a> {
             st.by_window_id.insert(tao_id, id);
             st.webviews.insert(id, webview);
         }
-        BrowserWindowHandle { id, state: self.state.clone() }
+        BrowserWindowHandle {
+            id,
+            state: self.state.clone(),
+        }
     }
 
     /// Send an event to a renderer: Electron `webContents.send`.
@@ -120,6 +170,18 @@ impl<'a> AppContext<'a> {
         if let Some(wv) = st.webviews.get(&handle.id) {
             let _ = wv.evaluate_script(&rustron_ipc::event_js(channel, payload));
         }
+    }
+
+    /// Install the in-memory asset resolver for `rustron://app/` BEFORE
+    /// creating windows (wry registers custom protocols on the builder).
+    /// The closure maps a request path (e.g. `/index.html`) to
+    /// `(bytes, mime_type)`, or `None` for 404.
+    pub fn set_embedded_resolver<F>(&self, resolver: F)
+    where
+        F: Fn(&str) -> Option<(Vec<u8>, String)> + Send + Sync + 'static,
+    {
+        let mut st = self.state.lock().unwrap();
+        st.embedded = Some(Arc::new(resolver));
     }
 
     /// Install a native menu (Electron `Menu.setApplicationMenu`).
@@ -132,7 +194,10 @@ impl<'a> AppContext<'a> {
     }
 
     /// Electron `dialog.showOpenDialog` (synchronous, native).
-    pub fn show_open_dialog(&self, options: &rustron_core::dialog::OpenDialogOptions) -> rustron_core::dialog::OpenDialogResult {
+    pub fn show_open_dialog(
+        &self,
+        options: &rustron_core::dialog::OpenDialogOptions,
+    ) -> rustron_core::dialog::OpenDialogResult {
         let mut dlg = rfd::FileDialog::new().set_title(&options.title);
         if !options.default_path.is_empty() {
             dlg = dlg.set_directory(&options.default_path);
@@ -141,13 +206,26 @@ impl<'a> AppContext<'a> {
             dlg = dlg.add_filter(label, exts);
         }
         let paths: Vec<String> = if options.open_directory {
-            dlg.pick_folder().map(|p| vec![p.to_string_lossy().into_owned()]).unwrap_or_default()
+            dlg.pick_folder()
+                .map(|p| vec![p.to_string_lossy().into_owned()])
+                .unwrap_or_default()
         } else if options.multi_selections {
-            dlg.pick_files().map(|ps| ps.iter().map(|p| p.to_string_lossy().into_owned()).collect()).unwrap_or_default()
+            dlg.pick_files()
+                .map(|ps| {
+                    ps.iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default()
         } else {
-            dlg.pick_file().map(|p| vec![p.to_string_lossy().into_owned()]).unwrap_or_default()
+            dlg.pick_file()
+                .map(|p| vec![p.to_string_lossy().into_owned()])
+                .unwrap_or_default()
         };
-        rustron_core::dialog::OpenDialogResult { canceled: paths.is_empty(), file_paths: paths }
+        rustron_core::dialog::OpenDialogResult {
+            canceled: paths.is_empty(),
+            file_paths: paths,
+        }
     }
 
     /// Electron `dialog.showMessageBox` (synchronous, native).
@@ -157,7 +235,9 @@ impl<'a> AppContext<'a> {
             .set_description(&options.message);
         dlg = match options.kind {
             rustron_core::dialog::MessageBoxType::Error => dlg.set_level(rfd::MessageLevel::Error),
-            rustron_core::dialog::MessageBoxType::Warning => dlg.set_level(rfd::MessageLevel::Warning),
+            rustron_core::dialog::MessageBoxType::Warning => {
+                dlg.set_level(rfd::MessageLevel::Warning)
+            }
             rustron_core::dialog::MessageBoxType::Info => dlg.set_level(rfd::MessageLevel::Info),
             _ => dlg.set_level(rfd::MessageLevel::Info),
         };
@@ -178,12 +258,16 @@ impl<'a> AppContext<'a> {
 
     /// Electron `clipboard.writeText/readText` (arboard).
     pub fn clipboard_write_text(&self, text: &str) -> rustron_core::Result<()> {
-        let mut cb = arboard::Clipboard::new().map_err(|e| rustron_core::RustronError::Ipc(e.to_string()))?;
-        cb.set_text(text.to_string()).map_err(|e| rustron_core::RustronError::Ipc(e.to_string()))
+        let mut cb = arboard::Clipboard::new()
+            .map_err(|e| rustron_core::RustronError::Ipc(e.to_string()))?;
+        cb.set_text(text.to_string())
+            .map_err(|e| rustron_core::RustronError::Ipc(e.to_string()))
     }
     pub fn clipboard_read_text(&self) -> rustron_core::Result<String> {
-        let mut cb = arboard::Clipboard::new().map_err(|e| rustron_core::RustronError::Ipc(e.to_string()))?;
-        cb.get_text().map_err(|e| rustron_core::RustronError::Ipc(e.to_string()))
+        let mut cb = arboard::Clipboard::new()
+            .map_err(|e| rustron_core::RustronError::Ipc(e.to_string()))?;
+        cb.get_text()
+            .map_err(|e| rustron_core::RustronError::Ipc(e.to_string()))
     }
 }
 
@@ -197,38 +281,83 @@ pub struct App {
     bun_script: Option<String>,
     bun_inline: Option<String>,
     bun_path: Option<String>,
+    bun_cwd: Option<std::path::PathBuf>,
+    embedded: Option<Arc<dyn Fn(&str) -> Option<(Vec<u8>, String)> + Send + Sync>>,
 }
 
 impl App {
     pub fn new(name: impl Into<String>, version: impl Into<String>) -> Self {
-        Self { name: name.into(), version: version.into(), ready: None, ipc_handler: None, menu_handler: None, bun_script: None, bun_inline: None, bun_path: None }
+        Self {
+            name: name.into(),
+            version: version.into(),
+            ready: None,
+            ipc_handler: None,
+            menu_handler: None,
+            bun_script: None,
+            bun_inline: None,
+            bun_path: None,
+            bun_cwd: None,
+            embedded: None,
+        }
     }
     /// Electron: `app.whenReady().then(cb)` — runs on `Event::Resumed`.
     pub fn on_ready<F>(&mut self, f: F) -> &mut Self
-    where F: FnOnce(&AppContext<'_>) + Send + 'static {
+    where
+        F: FnOnce(&AppContext<'_>) + Send + 'static,
+    {
         self.ready = Some(Box::new(f));
+        self
+    }
+    /// Serve renderer files from memory through `rustron://app/` — the
+    /// embedded-bundle mode produced by `rustron make`. Must be set before
+    /// `run()`; the resolver is registered on every window created later.
+    pub fn with_embedded_resolver<F>(&mut self, resolver: F) -> &mut Self
+    where
+        F: Fn(&str) -> Option<(Vec<u8>, String)> + Send + Sync + 'static,
+    {
+        self.embedded = Some(Arc::new(resolver));
         self
     }
     /// Register the `ipcMain.on/handle` equivalent.
     pub fn on_ipc<F>(&mut self, f: F) -> &mut Self
-    where F: Fn(&str, Value) -> Option<Value> + Send + Sync + 'static {
+    where
+        F: Fn(&str, Value) -> Option<Value> + Send + Sync + 'static,
+    {
         self.ipc_handler = Some(Arc::new(f));
         self
     }
     /// Handler for native menu clicks (muda MenuEvent id).
     pub fn on_menu<F>(&mut self, f: F) -> &mut Self
-    where F: Fn(&str) + Send + Sync + 'static {
+    where
+        F: Fn(&str) + Send + Sync + 'static,
+    {
         self.menu_handler = Some(Arc::new(f));
         self
     }
-    pub fn name(&self) -> &str { &self.name }
-    pub fn version(&self) -> &str { &self.version }
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn version(&self) -> &str {
+        &self.version
+    }
 
     /// Use Bun as the JavaScript main process instead of a Rust closure.
     /// The renderer still calls `ipcRenderer.invoke(...)`; messages are
     /// forwarded to `bun run <script>` over NDJSON stdin/stdout.
     pub fn with_bun_script(&mut self, script: impl Into<String>) -> &mut Self {
         self.bun_script = Some(script.into());
+        self
+    }
+    /// Like [`Self::with_bun_script`] but runs Bun with an explicit working
+    /// directory — used by embedded-bundle apps whose `main.ts` (and assets
+    /// such as `server.ts` / `vscode-web/`) were extracted to a temp dir.
+    pub fn with_bun_script_in(
+        &mut self,
+        script: impl Into<String>,
+        cwd: impl Into<std::path::PathBuf>,
+    ) -> &mut Self {
+        self.bun_script = Some(script.into());
+        self.bun_cwd = Some(cwd.into());
         self
     }
     /// Same, but with inline TypeScript source (no external file needed).
@@ -254,6 +383,7 @@ impl App {
             menu: None,
             ready_done: false,
             bun: None,
+            embedded: self.embedded.clone(),
         }));
         // Spawn Bun main process if configured, and route its replies/events
         // back into the matching webview.
@@ -265,8 +395,15 @@ impl App {
             let mut proc = if let Some(src) = &self.bun_inline {
                 BunProcess::spawn_inline(src, self.bun_path.as_deref())
             } else {
-                BunProcess::spawn(self.bun_script.as_deref().unwrap(), self.bun_path.as_deref())
-            }.expect("spawn bun main process (install Bun: curl -fsSL https://bun.sh/install | bash)");
+                BunProcess::spawn_in(
+                    self.bun_script.as_deref().unwrap(),
+                    self.bun_path.as_deref(),
+                    self.bun_cwd.as_deref(),
+                )
+            }
+            .expect(
+                "spawn bun main process (install Bun: curl -fsSL https://bun.sh/install | bash)",
+            );
             let tx_reply = bun_tx.clone();
             let tx_event = bun_tx.clone();
             proc.start_reader(
@@ -289,16 +426,26 @@ impl App {
                     let mut done = false;
                     {
                         let mut st = state.lock().unwrap();
-                        if !st.ready_done { st.ready_done = true; done = true; }
+                        if !st.ready_done {
+                            st.ready_done = true;
+                            done = true;
+                        }
                     }
                     if done {
                         if let Some(cb) = ready.take() {
-                            let ctx = AppContext { target: window_target, state: state.clone() };
+                            let ctx = AppContext {
+                                target: window_target,
+                                state: state.clone(),
+                            };
                             cb(&ctx);
                         }
                     }
                 }
-                Event::WindowEvent { event: WindowEvent::CloseRequested, window_id, .. } => {
+                Event::WindowEvent {
+                    event: WindowEvent::CloseRequested,
+                    window_id,
+                    ..
+                } => {
                     let mut st = state.lock().unwrap();
                     if let Some(our_id) = st.by_window_id.remove(&window_id) {
                         st.windows.remove(&our_id);
@@ -333,4 +480,26 @@ impl App {
             }
         });
     }
+}
+
+/// Minimal percent-decoding for custom-protocol request paths
+/// (`%20` -> space, `%2F` -> `/`, UTF-8 filenames). Invalid sequences are
+/// passed through unchanged.
+fn percent_decode_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(v) = u8::from_str_radix(hex, 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }

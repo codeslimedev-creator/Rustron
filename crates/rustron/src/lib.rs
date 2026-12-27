@@ -31,10 +31,12 @@
 
 pub mod app;
 pub mod bun;
+pub mod bundle;
 pub mod window;
 
 pub use app::{App, AppContext, IpcHandler};
 pub use bun::{BunProcess, DEFAULT_BUN_MAIN};
+pub use bundle::{Bundle, BundleManifest};
 pub use rustron_core::window::WindowOptions;
 pub use rustron_core::{Result, RustronError};
 pub use rustron_ipc::IpcMessage;
